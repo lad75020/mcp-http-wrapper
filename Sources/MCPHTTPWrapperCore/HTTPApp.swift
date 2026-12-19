@@ -20,15 +20,22 @@ actor HTTPApp {
     private let options: Options
     private let router: ToolRouter
     private let logger: Logger
+    private let poolStatus: @Sendable () async -> [PoolStatus]
+    private let statusFile: StatusFile?
+    private var statusTask: Task<Void, Never>?
+    private var statusPublished = false
     private var listener: Channel?
     private var connections: [ObjectIdentifier: Channel] = [:]
     private var sessions: [String: Session] = [:]
     private var stopping = false
 
-    init(options: Options, router: ToolRouter, logger: Logger) {
+    init(options: Options, router: ToolRouter, logger: Logger,
+         poolStatus: @escaping @Sendable () async -> [PoolStatus] = { [] }) {
         self.options = options
         self.router = router
         self.logger = logger
+        self.poolStatus = poolStatus
+        self.statusFile = options.statusFile.map { StatusFile(path: $0) }
     }
 
     func run() async throws {
@@ -49,7 +56,10 @@ actor HTTPApp {
             let listener = try await bootstrap.bind(host: options.host, port: options.port).get()
             self.listener = listener
             if stopping { try? await listener.close() }
-            else { logger.info("Listening on http://\(options.host):\(options.port)\(options.endpoint)") }
+            else {
+                logger.info("Listening on http://\(options.host):\(options.port)\(options.endpoint)")
+                startStatusPublication()
+            }
             let cleanup = Task {
                 while !Task.isCancelled {
                     do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { break }
@@ -68,6 +78,26 @@ actor HTTPApp {
         }
     }
 
+    private func startStatusPublication() {
+        guard let statusFile else { return }
+        statusTask = Task {
+            var reportedFailure = false
+            while !Task.isCancelled {
+                let pools = await poolStatus()
+                guard !stopping, !Task.isCancelled else { return }
+                do {
+                    try statusFile.publish(pools: pools)
+                    statusPublished = true
+                    reportedFailure = false
+                } catch {
+                    if !reportedFailure { logger.warning("Cannot publish wrapper status snapshot") }
+                    reportedFailure = true
+                }
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            }
+        }
+    }
+
     private func track(_ channel: Channel) async {
         guard !stopping else { try? await channel.close(); return }
         let id = ObjectIdentifier(channel)
@@ -78,6 +108,12 @@ actor HTTPApp {
 
     func stop() async {
         stopping = true
+        statusTask?.cancel()
+        statusTask = nil
+        if statusPublished {
+            statusFile?.remove()
+            statusPublished = false
+        }
         try? await listener?.close()
         listener = nil
         let sessions = Array(sessions.values)

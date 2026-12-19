@@ -15,6 +15,8 @@ private func parse(_ json: String) throws -> Configuration {
     #expect(server.args == [])
     #expect(server.env == [:])
     #expect(server.toolProcesses == [])
+    #expect(server.maxProcesses == 1 && server.queueLimit == 64)
+    #expect(server.queueWaitSeconds == 30 && server.scaleUpDelayMilliseconds == 250)
     #expect(server.cwd?.path == directory.appendingPathComponent("Fixtures").path)
     let configured = try parse(#"{"mcpServers":{"beta":{"command":"/bin/test","args":["a b","$HOME"],"env":{"VALUE":"42"}}}}"#)
     #expect(configured.servers["beta"]?.args == ["a b", "$HOME"])
@@ -24,7 +26,25 @@ private func parse(_ json: String) throws -> Configuration {
 @Test func acceptsDedicatedToolProcesses() throws {
     let config = try parse(#"{"mcpServers":{"alpha":{"command":"python3","toolProcesses":[["Echo-Plain.v2"],["__mcp_echo__","environment"]]}}}"#)
     #expect(config.servers["alpha"]?.toolProcesses == [["Echo-Plain.v2"], ["__mcp_echo__", "environment"]])
+    #expect(config.servers["alpha"]?.maxProcesses == 3)
 }
+
+#if canImport(CryptoKit)
+@Test func configDigestProtectsTheBytesTheChildActuallyLoads() throws {
+    let fm = FileManager.default
+    let parent = fm.temporaryDirectory.appendingPathComponent("wrapper-config-pin-\(UUID().uuidString)")
+    try fm.createDirectory(at: parent, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: parent) }
+    let path = parent.appendingPathComponent("fixture.json")
+    let committed = Data(#"{"mcpServers":{"alpha":{"command":"first-fixture"}}}"#.utf8)
+    let digest = Configuration.digest(of: committed)
+    try committed.write(to: path)
+    #expect(try Configuration.load(path: path.path, expectedDigest: digest).servers["alpha"]?.command == "first-fixture")
+    try Data(#"{"mcpServers":{"alpha":{"command":"different-fixture"}}}"#.utf8).write(to: path, options: .atomic)
+    #expect(throws: WrapperError.self) { try Configuration.load(path: path.path, expectedDigest: digest) }
+    #expect(try Configuration.load(path: path.path).servers["alpha"]?.command == "different-fixture")
+}
+#endif
 
 @Test(arguments: ["null", "{}", "[[]]", "[[1]]", #"[["x"],["x"]]"#,
                   #"[["x","x"]]"#, #"[[" "]]"#, #"[["x*"]]"#,
@@ -236,4 +256,36 @@ private actor RecordedCall {
                   ["--host", "0.0.0.0"], ["--host", "0.0.0.0", "--allow-remote"], ["--host", "example.com"]])
 func cliRejectsInvalidOrUnauthenticatedOptions(args: [String]) {
     #expect(throws: WrapperError.self) { try Options.parse(args) }
+}
+
+@Test(arguments: [
+    #""maxProcesses":0"#, #""maxProcesses":33"#, #""maxProcesses":true"#,
+    #""maxProcesses":1.5"#, #""maxProcesses":1,"toolProcesses":[["echo"]]"#,
+    #""queueLimit":-1"#, #""queueLimit":4097"#, #""queueLimit":null"#,
+    #""queueWaitSeconds":0"#, #""queueWaitSeconds":3601"#,
+    #""scaleUpDelayMilliseconds":-1"#, #""scaleUpDelayMilliseconds":60001"#,
+])
+func invalidPoolConfiguration(fields: String) {
+    #expect(throws: WrapperError.self) {
+        try parse("{\"mcpServers\":{\"fixture\":{\"command\":\"ignored\",\(fields)}}}")
+    }
+}
+
+@Test func poolConfigBoundsAndExactXcodeKey() throws {
+    let config = try parse(#"{"mcpServers":{"Xcode":{"command":"fixture","maxProcesses":32,"queueLimit":0,"queueWaitSeconds":3600,"scaleUpDelayMilliseconds":60000},"xcode":{"command":"fixture","maxProcesses":1}}}"#)
+    let server = try #require(config.servers["Xcode"])
+    #expect(server.maxProcesses == 32 && server.queueLimit == 0)
+    #expect(server.queueWaitSeconds == 3600 && server.scaleUpDelayMilliseconds == 60000)
+    #expect(throws: WrapperError.self) {
+        try parse(#"{"mcpServers":{"xcode":{"command":"fixture","maxProcesses":2}}}"#)
+    }
+    #expect(throws: WrapperError.self) {
+        try parse(#"{"mcpServers":{"xcode":{"command":"fixture","toolProcesses":[["echo"]]}}}"#)
+    }
+}
+
+@Test func statusFileRequiresAbsoluteDestination() throws {
+    #expect(try Options.parse([]).statusFile == nil)
+    #expect(try Options.parse(["--status-file", "/tmp/wrapper.json"]).statusFile == "/tmp/wrapper.json")
+    #expect(throws: WrapperError.self) { try Options.parse(["--status-file", "wrapper.json"]) }
 }

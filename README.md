@@ -19,6 +19,7 @@ From the repository root:
 swift build
 swift test
 scripts/integration.sh
+python3 -B scripts/pool-integration.py .build/debug/mcp-http-wrapper
 swift build -c release
 ```
 
@@ -80,6 +81,64 @@ server fields, wrong value types, invalid environment names, NUL characters,
 and nonexistent working directories are rejected with an error on stderr and
 a nonzero exit status. Environment values must be strings.
 
+### macOS menu-bar app
+
+Run `sh scripts/package-menu.sh` and open the `.app` path it prints. The app
+has a menu-bar item and no Dock icon. In **Servers**, open an existing wrapper
+JSON file or create a new one. Add, edit, or remove servers; configure their
+executable, arguments, working directory, environment, FIFO limits, and dedicated
+tool groups. **Apply to Draft** edits the draft; **Save JSON** validates and saves
+it. Existing files are checked for outside edits before replacement. New files
+are never written over existing files. Saved files are owner-readable/writable
+only; the on-disk JSON still contains any configured environment values.
+
+In **Service**, set the port and MCP path, then choose **Start Wrapper**. The app
+starts and monitors its own bundled CLI on loopback; it does not install,
+restart, or take ownership of an existing LaunchAgent. Do not start a second
+instance with the same stateful tools if another wrapper already runs them.
+The first explicit start enables subsequent automatic starts for that configuration.
+The app remembers the configuration file, port, and MCP path. If the app is a macOS
+Login Item, reopening it at login starts the same bundled service without a separate
+LaunchAgent. A manual stop applies to the current app session; normal quit stops the
+owned service. Applied edits are saved before normal stop or quit, and take effect on
+the next service start. The selected JSON is the source of truth; launch settings do
+not contain its environment values. If the configuration changes outside the app,
+reopen it and start it explicitly to approve the changed configuration. An occupied
+port is reported rather than silently changing ports or replacing another process.
+**Live Queues** shows ready, starting and active workers, queue depth, oldest wait,
+last dispatch wait, and overflow and expiry counts when nonzero.
+
+When upgrading from 1.0, select the existing JSON and enter the existing port and
+MCP path once, then start the wrapper. Version 1.0 did not save those choices.
+Check that the updated app is still listed in **System Settings → General → Login Items**.
+For an isolated packaged-app check, run `python3 -B scripts/menu-relaunch-smoke.py "<app-path>"`
+with the `.app` produced by `package-menu.sh`.
+
+### FIFO and on-demand workers
+
+The following optional integer fields belong to an individual `mcpServers`
+entry. No existing entry needs to add them to keep a single general worker.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `maxProcesses` | `1 + toolProcesses.count` | Total cap, `1`–`32`, including the primary, dedicated processes, and elastic general workers; must leave at least one general slot. The exact server key `xcode` requires one process and no dedicated groups. |
+| `queueLimit` | `64` | Maximum waiting calls **per pool**, `0`–`4096`, excluding active calls. `0` admits immediate calls only. |
+| `queueWaitSeconds` | `30` | Maximum wait before dispatch starts, `1`–`3600` seconds; separate from the downstream call timeout. |
+| `scaleUpDelayMilliseconds` | `250` | Minimum sustained backlog before the general pool starts an extra worker, `0`–`60000` milliseconds. |
+
+The general pool starts one worker, initializes additional workers as needed,
+verifies their tool catalog matches the primary, and reuses them until shutdown.
+Within each pool the wrapper sends tool requests in FIFO admission order across
+HTTP sessions. Responses can finish out of order across workers. Dedicated
+processes and other servers have independent queues. Overloaded and expired
+calls return an MCP tool error without reaching a child. The wrapper does not
+retry a failed tool call or replace the stateful primary automatically.
+
+For example, `"maxProcesses": 8` and `"toolProcesses": [["run_doctor"]]` leaves
+up to seven general GBrain workers, including the primary, plus one dedicated
+diagnostic worker. Only enable pooling for a backend that supports independent
+instances. Size it for aggregate load, including processes outside this wrapper.
+
 ### Dedicated processes for selected tools
 
 Optional `toolProcesses` is an array of up to eight nonempty arrays of exact,
@@ -90,7 +149,7 @@ single process. For GBrain, merge `"toolProcesses": [["run_doctor"]]` into the
 existing `gbrain` entry, or use the standalone `mcp-http-wrapper.json` example
 with `--config mcp-http-wrapper.json` and `gbrain` on `PATH`.
 
-Unlisted tools run on the primary process. The wrapper lists tools only once,
+Unlisted tools run in the general pool. The wrapper lists tools only once,
 under their existing public names. Startup refuses unknown or ambiguous routed
 tools and refuses a dedicated instance whose routed descriptor does not match
 the primary's. If a running dedicated process fails, its tools return errors;
@@ -144,6 +203,7 @@ and future fields and content types.
 | `--host <address>` | `127.0.0.1` | `127.0.0.1`, `localhost`, or `::1` |
 | `--port <number>` | `3000` | Integer from 1 to 65535 |
 | `--endpoint <path>` | `/mcp` | Absolute HTTP path without whitespace, query, or fragment |
+| `--status-file <absolute path>` | off | Publish a local JSON snapshot once listening. Use a file dedicated to this process in an owner-controlled directory; it is replaced atomically and removed on graceful shutdown. No new HTTP route is exposed. |
 | `--allow-remote` | off | Acknowledges remote intent; remote binding is still refused because authentication is not implemented |
 | `--help` | | Print usage and exit |
 
@@ -167,10 +227,11 @@ than one hour are expired by a periodic cleanup task.
 
 ## Lifecycle and failures
 
-All children initialize and finish paginated tool discovery before the HTTP
-listener starts. Repeated pagination cursors fail startup. A launch,
-initialization, discovery, collision, or bind failure exits nonzero and cleans
-up started children. Downstream initialization and each `tools/list` page have
+Primary and dedicated children initialize and finish paginated tool discovery
+before the HTTP listener starts; elastic workers initialize on demand. Repeated
+pagination cursors fail discovery. A primary/dedicated startup, collision, or
+bind failure exits nonzero and cleans up started children. Downstream
+initialization and each `tools/list` page have
 their own 30-second timeout. Tool calls have a 60-second timeout, except the exact
 native tool `RunSomeTests` on the exact configured server key `xcode`, which has
 a 180-second timeout. A call to `xcode_RunSomeTests` uses that timeout after

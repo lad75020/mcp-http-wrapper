@@ -7,6 +7,7 @@ let package = Package(
     products: [
         .library(name: "MCPHTTPWrapperCore", targets: ["MCPHTTPWrapperCore"]),
         .executable(name: "mcp-http-wrapper", targets: ["mcp-http-wrapper"]),
+        .executable(name: "mcp-wrapper-menu", targets: ["MCPWrapperMenu"]),
     ],
     dependencies: [
         .package(url: "https://github.com/modelcontextprotocol/swift-sdk.git", exact: "0.12.1"),
@@ -26,6 +27,8 @@ let package = Package(
             .product(name: "SystemPackage", package: "swift-system"),
         ]),
         .executableTarget(name: "mcp-http-wrapper", dependencies: ["MCPHTTPWrapperCore"]),
+        .executableTarget(name: "MCPWrapperMenu", dependencies: ["MCPHTTPWrapperCore"]),
         .testTarget(name: "MCPHTTPWrapperCoreTests", dependencies: ["MCPHTTPWrapperCore"]),
+        .testTarget(name: "MCPWrapperMenuTests", dependencies: ["MCPWrapperMenu"]),
     ]
 )

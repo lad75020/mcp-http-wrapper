@@ -9,15 +9,36 @@ private actor WireTransport: Transport {
     private let stream: AsyncThrowingStream<Data, Error>
     private let continuation: AsyncThrowingStream<Data, Error>.Continuation
     private(set) var sent: [Data] = []
+    private var holdToolWrites = false
+    private var toolWrite: CheckedContinuation<Void, Never>?
+    private var writeStarted: CheckedContinuation<Void, Never>?
+
+    func holdNextToolWrite() { holdToolWrites = true }
+    func waitForToolWrite() async {
+        if toolWrite != nil { return }
+        await withCheckedContinuation { writeStarted = $0 }
+    }
+    func finishToolWrite() {
+        holdToolWrites = false
+        toolWrite?.resume()
+        toolWrite = nil
+    }
 
     init() { (stream, continuation) = AsyncThrowingStream.makeStream() }
     func connect() {}
     func disconnect() { continuation.finish() }
     func receive() -> AsyncThrowingStream<Data, Error> { stream }
     func push(_ data: Data) { continuation.yield(data) }
-    func send(_ data: Data) throws {
+    func send(_ data: Data) async throws {
         sent.append(data)
         let message = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        if message["method"] as? String == "tools/call", holdToolWrites {
+            await withCheckedContinuation { continuation in
+                toolWrite = continuation
+                writeStarted?.resume()
+                writeStarted = nil
+            }
+        }
         if message["method"] as? String == "initialize" {
             let result: [String: Any] = ["protocolVersion": "2025-11-25", "capabilities": ["tools": [:]],
                                         "serverInfo": ["name": "test", "version": "1"]]
@@ -137,6 +158,7 @@ private actor StalledFrameWire: Transport {
                 try await context.value
             }
         }
+        await relay.waitForSend()
         await transport.untrack(request.id)
     }
     let messages = try await wire.sent.map { try JSONSerialization.jsonObject(with: $0) as! [String: Any] }
@@ -154,8 +176,36 @@ private actor StalledFrameWire: Transport {
                 try await context.value
             }
         }
+        await relay.waitForSend()
         await transport.untrack(request.id)
     }
+    await client.disconnect()
+}
+
+private actor SendProbe {
+    private(set) var finished = false
+    func finish() { finished = true }
+}
+
+@Test func sdkSendHookRunsAfterTheFrameWriterReturns() async throws {
+    let wire = WireTransport()
+    let transport = ToolPayloadTransport(OutboundFrameTransport(wire))
+    let client = Client(name: "test", version: "1")
+    _ = try await client.connect(transport: transport)
+    await wire.holdNextToolWrite()
+    let probe = SendProbe()
+    let request = ProxyCallTool.request(.init(name: "held"))
+    let relay = PendingCancellation(client: client, id: request.id, onSent: { await probe.finish() })
+    await transport.track(request.id, cancellation: relay)
+    let context = try await client.send(request)
+    await wire.waitForToolWrite()
+    #expect(await !probe.finished)
+    await wire.finishToolWrite()
+    await relay.waitForSend()
+    #expect(await probe.finished)
+    await relay.cancel()
+    await #expect(throws: CancellationError.self) { try await context.value }
+    await transport.untrack(request.id)
     await client.disconnect()
 }
 
@@ -172,10 +222,12 @@ private actor StalledFrameWire: Transport {
         }
         #expect(start.duration(to: .now) < .seconds(3))
         _ = try await child.call(.init(name: "__mcp_echo__", arguments: ["message": "after-timeout"]))
-        let active = Task { try await child.call(.init(name: "__mcp_echo__", arguments: ["message": "__hang__"])) }
+        let pool = WorkerPool(server: "alpha", lane: "general", configuration: try #require(config.servers["alpha"]),
+                              maxWorkers: 1, primary: child, tools: [], logger: Logger(label: "test.pool"))
+        let active = Task { try await pool.call(.init(name: "__mcp_echo__", arguments: ["message": "__hang__"])) }
         try await Task.sleep(for: .milliseconds(100))
         let queued = (0..<20).map { _ in
-            Task { try await child.call(.init(name: "__mcp_echo__", arguments: ["message": "__hang__"])) }
+            Task { try await pool.call(.init(name: "__mcp_echo__", arguments: ["message": "__hang__"])) }
         }
         try await Task.sleep(for: .milliseconds(50))
         for task in queued { task.cancel() }
@@ -184,13 +236,14 @@ private actor StalledFrameWire: Transport {
         }
         // Cancellation before queue registration must not leave an orphan ticket.
         for _ in 0..<50 {
-            let immediate = Task { try await child.call(.init(name: "__mcp_echo__", arguments: ["message": "__hang__"])) }
+            let immediate = Task { try await pool.call(.init(name: "__mcp_echo__", arguments: ["message": "__hang__"])) }
             immediate.cancel()
             await #expect(throws: CancellationError.self) { try await immediate.value }
         }
         active.cancel()
         await #expect(throws: CancellationError.self) { try await active.value }
-        _ = try await child.call(.init(name: "__mcp_echo__", arguments: ["message": "after-cancel"]))
+        _ = try await pool.call(.init(name: "__mcp_echo__", arguments: ["message": "after-cancel"]))
+        await pool.stop()
         await child.stop()
     } catch {
         await child.stop()

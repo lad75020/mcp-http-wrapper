@@ -41,27 +41,53 @@ enum ToolPayloadEscaping {
     }
 }
 
-/// Client.send returns before installing its continuation. This relay is notified
-/// by Transport.send, which the SDK invokes AFTER installing it. Cancellation is
-/// latched before registration and delivered at that boundary, never lost.
+/// SDK 0.12.1 returns a request context before registering and writing the
+/// request. The transport is the first point that can observe the complete send.
 actor PendingCancellation {
     private let client: Client
     private let id: ID
+    let sendBy: ContinuousClock.Instant?
+    private let onSent: @Sendable () async -> Void
     private var registered = false
+    private var finished = false
     private var cancelled = false
+    private var sendWaiter: CheckedContinuation<Void, Never>?
 
-    init(client: Client, id: ID) { self.client = client; self.id = id }
+    init(client: Client, id: ID, sendBy: ContinuousClock.Instant? = nil,
+         onSent: @escaping @Sendable () async -> Void = {}) {
+        self.client = client
+        self.id = id
+        self.sendBy = sendBy
+        self.onSent = onSent
+    }
 
-    func didRegister() async -> Bool {
+    func didRegister() -> Bool {
         registered = true
-        if cancelled { try? await client.cancelRequest(id, reason: "Wrapper request cancelled") }
         return !cancelled
+    }
+
+    func didFinishSend(delivered: Bool = true) async {
+        if delivered { await onSent() }
+        if cancelled { await notifyCancellation() }
+        finished = true
+        sendWaiter?.resume()
+        sendWaiter = nil
+    }
+
+    func waitForSend() async {
+        guard !finished else { return }
+        await withCheckedContinuation { sendWaiter = $0 }
     }
 
     func cancel() async {
         guard !cancelled else { return }
         cancelled = true
-        if registered { try? await client.cancelRequest(id, reason: "Wrapper request cancelled") }
+        // Once admitted, the frame is allowed to finish before its notification.
+        if registered && finished { await notifyCancellation() }
+    }
+
+    private func notifyCancellation() async {
+        try? await client.cancelRequest(id, reason: "Wrapper request cancelled")
     }
 }
 
@@ -73,6 +99,7 @@ actor ToolPayloadTransport: Transport, HTTPContextProviding {
     private var incomingResponses: Set<ID> = []
     private var outgoingResponses: Set<ID> = []
     private var cancellations: [ID: PendingCancellation] = [:]
+    private var connected = false
     private var reader: Task<Void, Never>?
     private let stream: AsyncThrowingStream<Data, Error>
     private let continuation: AsyncThrowingStream<Data, Error>.Continuation
@@ -90,8 +117,9 @@ actor ToolPayloadTransport: Transport, HTTPContextProviding {
 
     func connect() async throws {
         try await base.connect()
+        connected = true
         reader = Task {
-            defer { reader = nil }
+            defer { reader = nil; connected = false }
             do {
                 for try await data in await base.receive() {
                     continuation.yield(try rewrite(data, protecting: true))
@@ -102,7 +130,13 @@ actor ToolPayloadTransport: Transport, HTTPContextProviding {
             } catch { continuation.finish(throwing: error) }
         }
     }
+    func isHealthy() async -> Bool {
+        guard connected, let outbound = base as? OutboundFrameTransport else { return connected }
+        return await outbound.isHealthy()
+    }
+
     func disconnect() async {
+        connected = false
         reader?.cancel()
         reader = nil
         continuation.finish()
@@ -117,12 +151,26 @@ actor ToolPayloadTransport: Transport, HTTPContextProviding {
         // Decode only envelope IDs here; arbitrary payload strings never use SDK Value.
         let envelopes = try JSONSerialization.jsonObject(with: data)
         let messages = (envelopes as? [[String: Any]]) ?? ((envelopes as? [String: Any]).map { [$0] } ?? [])
-        for message in messages {
-            if message["method"] != nil, let id = Self.id(message), let relay = cancellations[id] {
+        // A tracked call is a single SDK request. For all other messages keep
+        // the generic batch-aware payload rewrite and the same frame writer.
+        if messages.count == 1, let message = messages.first, message["method"] != nil,
+           let id = Self.id(message), let relay = cancellations[id] {
+            do {
                 guard await relay.didRegister() else { throw CancellationError() }
+                let rewritten = try rewrite(data, protecting: false)
+                if let outbound = base as? OutboundFrameTransport {
+                    try await outbound.send(rewritten, sendBy: relay.sendBy)
+                } else {
+                    try await base.send(rewritten)
+                }
+            } catch {
+                await relay.didFinishSend(delivered: false)
+                throw error
             }
+            await relay.didFinishSend()
+        } else {
+            try await base.send(rewrite(data, protecting: false))
         }
-        try await base.send(rewrite(data, protecting: false))
     }
 
     private static func id(_ message: [String: Any]) -> ID? {

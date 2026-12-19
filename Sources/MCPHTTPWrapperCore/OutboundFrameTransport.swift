@@ -13,6 +13,7 @@ actor OutboundFrameTransport: Transport {
     private struct Frame {
         let id = UUID()
         let data: Data
+        let sendBy: ContinuousClock.Instant?
         let continuation: CheckedContinuation<Void, Error>
     }
     private struct Active {
@@ -23,6 +24,8 @@ actor OutboundFrameTransport: Transport {
     private var queue: [Frame] = []
     private var active: Active?
     private var failure: (any Error)?
+    private var disconnecting: Task<Void, Never>?
+    private var failedWriter: Task<Void, Never>?
 
     init(_ base: any Transport, frameTimeout: Duration = .seconds(5)) {
         self.base = base
@@ -41,18 +44,26 @@ actor OutboundFrameTransport: Transport {
 
     func receive() -> AsyncThrowingStream<Data, Error> { stream }
 
-    func send(_ data: Data) async throws {
+    func isHealthy() -> Bool { failure == nil }
+
+    func send(_ data: Data) async throws { try await send(data, sendBy: nil) }
+
+    func send(_ data: Data, sendBy: ContinuousClock.Instant?) async throws {
         if let failure { throw failure }
         // Once accepted, a frame must finish even if its caller is cancelled.
         // Neither the writer nor its deadline inherits the caller's cancellation.
         try await withCheckedThrowingContinuation { continuation in
-            queue.append(Frame(data: data, continuation: continuation))
+            queue.append(Frame(data: data, sendBy: sendBy, continuation: continuation))
             startNext()
         }
     }
 
     private func startNext() {
         guard active == nil, failure == nil, !queue.isEmpty else { return }
+        while let deadline = queue.first?.sendBy, deadline <= .now {
+            queue.removeFirst().continuation.resume(throwing: PoolError.expired)
+        }
+        guard !queue.isEmpty else { return }
         let frame = queue.removeFirst()
         let writer = Task {
             do {
@@ -80,7 +91,10 @@ actor OutboundFrameTransport: Transport {
     }
 
     private func fail(_ error: any Error) async {
-        guard failure == nil else { return }
+        guard failure == nil else {
+            await disconnecting?.value
+            return
+        }
         // Poison the connection BEFORE any suspension or waking callers. No new
         // frame may follow a failed/partial one, even while disconnect is running.
         failure = error
@@ -92,12 +106,19 @@ actor OutboundFrameTransport: Transport {
         // SDK disconnect alone does not stop its write loop. Cancelling our own
         // writer interrupts its retry sleep; this is safe only after poisoning.
         current?.writer.cancel()
+        failedWriter = current?.writer
+        let disconnecting = Task { await base.disconnect() }
+        self.disconnecting = disconnecting
         current?.frame.continuation.resume(throwing: error)
         for frame in waiting { frame.continuation.resume(throwing: error) }
-        await base.disconnect()
+        await disconnecting.value
     }
 
     func disconnect() async {
         await fail(WrapperError("Downstream stdio transport disconnected."))
+        // The SDK writer may still be leaving its retry loop. The process owner
+        // can close the borrowed file descriptors only after that loop exits.
+        await failedWriter?.value
+        failedWriter = nil
     }
 }

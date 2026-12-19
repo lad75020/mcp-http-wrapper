@@ -1,4 +1,8 @@
 import Foundation
+import CoreFoundation
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 
 public struct WrapperError: Error, CustomStringConvertible, Sendable {
     public let description: String
@@ -12,25 +16,53 @@ public struct ServerConfiguration: Sendable, Equatable {
     public let cwd: URL?
     public let toolProcesses: [[String]]
 
-    init(command: String, args: [String], env: [String: String], cwd: URL?, toolProcesses: [[String]] = []) {
+    public let maxProcesses: Int
+    public let queueLimit: Int
+    public let queueWaitSeconds: Int
+    public let scaleUpDelayMilliseconds: Int
+
+    public init(command: String, args: [String], env: [String: String], cwd: URL?,
+                toolProcesses: [[String]] = [], maxProcesses: Int? = nil, queueLimit: Int = 64,
+                queueWaitSeconds: Int = 30, scaleUpDelayMilliseconds: Int = 250) {
         self.command = command
         self.args = args
         self.env = env
         self.cwd = cwd
         self.toolProcesses = toolProcesses
+        self.maxProcesses = maxProcesses ?? (1 + toolProcesses.count)
+        self.queueLimit = queueLimit
+        self.queueWaitSeconds = queueWaitSeconds
+        self.scaleUpDelayMilliseconds = scaleUpDelayMilliseconds
     }
 }
 
 public struct Configuration: Sendable {
     public let servers: [String: ServerConfiguration]
+    package static let expectedDigestEnvironmentKey = "MCP_WRAPPER_EXPECTED_CONFIG_SHA256"
 
-    public static func load(path: String) throws -> Configuration {
+    public static func load(path: String, expectedDigest: String? = nil) throws -> Configuration {
         let url = URL(fileURLWithPath: path).standardizedFileURL
         let data: Data
         do { data = try Data(contentsOf: url) }
         catch { throw WrapperError("Cannot read config at \(url.path); check that the file exists and is readable.") }
+        if let expectedDigest {
+            // Validate the same bytes we will parse, not a reread in the supervising app.
+            #if canImport(CryptoKit)
+            guard digest(of: data) == expectedDigest else {
+                throw WrapperError("Configuration changed before the service opened it. Review and reopen the saved JSON.")
+            }
+            #else
+            throw WrapperError("Pinned configuration startup is unavailable on this platform.")
+            #endif
+        }
         return try parse(data, relativeTo: url.deletingLastPathComponent())
     }
+
+    #if canImport(CryptoKit)
+    package static func digest(of data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", Int($0)) }.joined()
+    }
+    #endif
 
     public static func parse(_ data: Data, relativeTo directory: URL) throws -> Configuration {
         let json: Any
@@ -48,7 +80,8 @@ public struct Configuration: Sendable {
             guard let entry = entries[name] as? [String: Any] else {
                 throw WrapperError("Server '\(name)' must be an object.")
             }
-            let unknown = Set(entry.keys).subtracting(["command", "args", "env", "cwd", "toolProcesses"])
+            let unknown = Set(entry.keys).subtracting(["command", "args", "env", "cwd", "toolProcesses", "maxProcesses",
+                "queueLimit", "queueWaitSeconds", "scaleUpDelayMilliseconds"])
             guard unknown.isEmpty else {
                 throw WrapperError("Server '\(name)' has unknown fields: \(unknown.sorted().joined(separator: ", ")).")
             }
@@ -79,10 +112,33 @@ public struct Configuration: Sendable {
                 }
             }
             let toolProcesses = try parseToolProcesses(entry["toolProcesses"], server: name)
-            servers[name] = ServerConfiguration(command: command, args: args, env: env, cwd: cwd,
-                                                toolProcesses: toolProcesses)
+            // Omitted caps preserve the legacy primary plus dedicated groups.
+            let configuration = try ServerConfiguration(
+                command: command, args: args, env: env, cwd: cwd, toolProcesses: toolProcesses,
+                maxProcesses: integer(entry["maxProcesses"], "maxProcesses", server: name, range: 1...32),
+                queueLimit: integer(entry["queueLimit"], "queueLimit", server: name, range: 0...4096) ?? 64,
+                queueWaitSeconds: integer(entry["queueWaitSeconds"], "queueWaitSeconds", server: name, range: 1...3600) ?? 30,
+                scaleUpDelayMilliseconds: integer(entry["scaleUpDelayMilliseconds"], "scaleUpDelayMilliseconds",
+                                                   server: name, range: 0...60000) ?? 250)
+            guard configuration.maxProcesses >= 1 + toolProcesses.count else {
+                throw WrapperError("Server '\(name)': 'maxProcesses' must cover the primary and every 'toolProcesses' group.")
+            }
+            guard name != "xcode" || (configuration.maxProcesses == 1 && toolProcesses.isEmpty) else {
+                throw WrapperError("Server 'xcode' requires 'maxProcesses' of 1 and no 'toolProcesses' groups.")
+            }
+            servers[name] = configuration
         }
         return Configuration(servers: servers)
+    }
+
+    private static func integer(_ raw: Any?, _ field: String, server: String,
+                                range: ClosedRange<Int>) throws -> Int? {
+        guard let raw else { return nil }
+        guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let value = Int(exactly: number.doubleValue), range.contains(value) else {
+            throw WrapperError("Server '\(server)': '\(field)' must be an integer in \(range.lowerBound)...\(range.upperBound).")
+        }
+        return value
     }
 
     private static func parseToolProcesses(_ raw: Any?, server: String) throws -> [[String]] {

@@ -25,7 +25,9 @@ private actor Runtime {
         do {
             let router = try await manager.start(configuration: configuration, logger: logger)
             guard !stopping else { await manager.stop(); return }
-            let app = HTTPApp(options: options, router: router, logger: logger)
+            let app = HTTPApp(options: options, router: router, logger: logger) { [manager] in
+                await manager.snapshot()
+            }
             self.app = app
             try await app.run()
             await stop()
@@ -62,7 +64,8 @@ public enum WrapperMain {
         do {
             let options = try Options.parse(Array(CommandLine.arguments.dropFirst()))
             if options.help { print(Options.usage); return }
-            let configuration = try Configuration.load(path: options.config)
+            let expectedDigest = ProcessInfo.processInfo.environment[Configuration.expectedDigestEnvironmentKey]
+            let configuration = try Configuration.load(path: options.config, expectedDigest: expectedDigest)
             let logger = Logger(label: "mcp-http-wrapper", factory: { StreamLogHandler.standardError(label: $0) })
             let runtime = Runtime(options: options, configuration: configuration, logger: logger)
             let group = ServiceGroup(services: [WrapperService(runtime: runtime)],

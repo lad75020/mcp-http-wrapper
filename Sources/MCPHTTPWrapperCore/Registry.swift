@@ -90,9 +90,11 @@ public struct ToolRouter: Sendable {
                                                         arguments: parameters.arguments, meta: parameters._meta))
         } catch {
             if Task.isCancelled { throw CancellationError() }
-            // Downstream errors can contain arguments or results. Never copy their raw text into logs/responses.
+            // Downstream errors can contain arguments or results. Never copy their raw text.
+            let message = (error as? PoolError).map { "\($0.message) Downstream \(source)." }
+                ?? "Downstream server '\(source.server)' failed calling '\(source.nativeName)'; check that server's health and restart the wrapper if needed."
             return ToolCallResult([
-                "content": [["type": "text", "text": .string("Downstream server '\(source.server)' failed calling '\(source.nativeName)'; check that server's health and restart the wrapper if needed.")]],
+                "content": [["type": "text", "text": .string(message)]],
                 "isError": true,
             ])
         }
