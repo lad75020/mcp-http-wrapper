@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "gbrain": {
+      "command": "gbrain",
+      "args": ["serve"],
+      "toolProcesses": [["run_doctor"]]
+    }
+  }
+}

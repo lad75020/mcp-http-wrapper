@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "alpha": {
+      "command": "python3",
+      "args": ["-B", "alpha_server.py"],
+      "env": {"LANG": "en_US.UTF-8"},
+      "cwd": "Fixtures"
+    },
+    "beta": {
+      "command": "python3",
+      "args": ["-B", "beta_server.py"],
+      "env": {},
+      "cwd": "Fixtures"
+    }
+  }
+}
